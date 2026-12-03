@@ -199,6 +199,7 @@ pub fn handle(
                 deleted_only: p.get("deleted").map(String::as_str) == Some("1"),
                 page: int(&p, "page", 1).max(1) as usize,
                 limit: int(&p, "limit", 50).clamp(1, 200) as usize,
+                ..Query::default()
             };
             Ok((200, serde_json::to_value(view::list(cfg, &db, &q)?)?))
         }

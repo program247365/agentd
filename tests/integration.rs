@@ -200,6 +200,106 @@ fn deleted_transcript_survives_with_tool_steps_and_secrets_go_to_the_vault() {
 }
 
 #[test]
+fn search_and_show_from_the_command_line_never_print_a_secret() {
+    if !have_dolt() {
+        eprintln!("skipping: dolt not installed");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let a = Mac::new(base.path(), "mac-a", KEY_A);
+    let token = fake_token();
+    let file = a.write_claude(
+        "-Users-x-alpha",
+        UUID_A,
+        &session(
+            "claude-opus-5-5",
+            "/Users/x/alpha",
+            "deploy please",
+            "flyctl deploy --remote-only",
+            &format!("pushing with {token} done"),
+        ),
+    );
+    a.write_claude(
+        "-Users-x-beta",
+        UUID_B,
+        &session(
+            "claude-opus-5-5",
+            "/Users/x/beta",
+            "tests",
+            "cargo test",
+            "ok",
+        ),
+    );
+    a.run(&["ingest"]);
+    // the agent deletes the transcript; search still finds it
+    std::fs::remove_file(&file).unwrap();
+    a.run(&["run"]);
+
+    let json_of = |args: &[&str]| -> Value {
+        serde_json::from_str(&a.run(args)).unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    };
+    let r = json_of(&["search", "flyctl", "pushing", "--json"]);
+    assert_eq!(r["total"], 1, "{r}");
+    let hit = &r["results"][0];
+    assert_eq!(
+        hit["ref"],
+        format!("mac-a:claude:-Users-x-alpha/{UUID_A}.jsonl")
+    );
+    assert_eq!(hit["cwd"], "/Users/x/alpha");
+    assert_eq!(hit["on_disk"], false);
+    assert_eq!(hit["hits"], 2, "{hit}");
+    let shown = a.run(&["search", "pushing"]);
+    assert!(shown.contains("**pushing**"), "{shown}");
+    assert!(shown.contains("deleted by the agent"), "{shown}");
+    assert!(!shown.contains(&token), "{shown}");
+
+    // scoping: by directory (segment-wise) and by time
+    assert_eq!(
+        json_of(&["search", "deploy", "--cwd", "/Users/x/beta", "--json"])["total"],
+        0
+    );
+    assert_eq!(
+        json_of(&["search", "deploy", "--cwd", "/Users/x", "--json"])["total"],
+        1
+    );
+    assert_eq!(
+        json_of(&["search", "deploy", "--since", "2030-01-01", "--json"])["total"],
+        0
+    );
+    assert_eq!(
+        json_of(&["search", "cargo", "--since", "2025-12-31", "--json"])["total"],
+        1
+    );
+
+    // the ref opens it, at the matching event, redacted
+    let s = json_of(&["show", hit["ref"].as_str().unwrap(), "--json"]);
+    let text = s["events"].to_string();
+    assert!(text.contains("flyctl deploy --remote-only"), "{s}");
+    assert!(text.contains("[REDACTED:github-token:"), "{s}");
+    assert!(!text.contains(&token));
+    assert!(s["session"]["title"].is_string());
+    let page = json_of(&[
+        "show",
+        hit["ref"].as_str().unwrap(),
+        "--from",
+        "1",
+        "--limit",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    assert_eq!(page["events"][0]["idx"], 1);
+    assert_eq!(page["next"], 2);
+
+    let bad = a
+        .cmd(&["show", "mac-a:claude:nope.jsonl"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("isn't in the archive"));
+}
+
+#[test]
 fn two_macs_sync_through_a_remote_and_a_redact_propagates() {
     if !have_dolt() {
         eprintln!("skipping: dolt not installed");

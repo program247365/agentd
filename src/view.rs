@@ -252,6 +252,10 @@ pub struct Query {
     pub q: Option<String>,
     pub subagents: bool,
     pub deleted_only: bool,
+    /// only sessions run in this directory or below it
+    pub cwd: Option<String>,
+    /// only sessions active at or after this RFC 3339 time (or date)
+    pub since: Option<String>,
     pub page: usize,
     pub limit: usize,
 }
@@ -286,6 +290,22 @@ pub fn match_query(q: &str) -> Option<String> {
         .map(|w| format!("\"{w}\""))
         .collect();
     (!words.is_empty()).then(|| words.join(" OR "))
+}
+
+/// `cwd` is `dir` or inside it (by path segment: /a/b is not inside /a/bc).
+fn under(cwd: &str, dir: &str) -> bool {
+    let dir = dir.trim_end_matches('/');
+    dir.is_empty()
+        || cwd == dir
+        || cwd
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// When the view was last written: how fresh a search is.
+pub fn indexed_at(db: &Path) -> Option<String> {
+    let m = std::fs::metadata(db).ok()?.modified().ok()?;
+    Some(humantime::format_rfc3339_seconds(m).to_string())
 }
 
 fn row_from(r: &rusqlite::Row, cfg: &Config) -> rusqlite::Result<SessionRow> {
@@ -375,6 +395,12 @@ pub fn list(cfg: &Config, db: &Path, q: &Query) -> Result<Page> {
         })
         .filter(|r| q.subagents || r.shape != "subagent")
         .filter(|r| !q.deleted_only || (r.this_machine && !r.on_disk))
+        .filter(|r| q.cwd.as_deref().map_or(true, |d| under(&r.cwd, d)))
+        .filter(|r| {
+            q.since
+                .as_deref()
+                .map_or(true, |t| r.updated_at.as_str() >= t)
+        })
         .collect();
     // newest activity first; both kinds of timestamp are UTC RFC 3339
     rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -511,4 +537,107 @@ pub fn get(
         events,
         offset,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Roots;
+
+    fn cfg(home: &Path) -> Config {
+        Config {
+            home: home.to_path_buf(),
+            machine: "mac-a".into(),
+            roots: Roots {
+                claude_projects: home.join("claude"),
+                codex_sessions: home.join("codex/sessions"),
+                codex_home: home.join("codex"),
+                pi_sessions: home.join("pi"),
+            },
+        }
+    }
+
+    fn add(conn: &Connection, rel: &str, cwd: &str, ended: &str, texts: &[&str]) {
+        conn.execute(
+            "INSERT INTO sessions VALUES ('mac-a', 'claude', ?1, 'id', 'sha', ?1, ?2, 'm', ?3, ?3, 1, 0, '', ?4, 0)",
+            params![rel, cwd, ended, texts.len() as i64],
+        )
+        .unwrap();
+        for (i, t) in texts.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO events (machine, kind, rel_path, idx, seq, ts, role, text, error)
+                 VALUES ('mac-a', 'claude', ?1, ?2, ?2, '', 'user', ?3, 0)",
+                params![rel, i as i64, t],
+            )
+            .unwrap();
+        }
+    }
+
+    fn found(cfg: &Config, db: &Path, q: Query) -> Vec<(String, i64)> {
+        list(cfg, db, &Query { limit: 50, ..q })
+            .unwrap()
+            .sessions
+            .into_iter()
+            .map(|r| (r.rel_path, r.hit_idx.unwrap_or(-1)))
+            .collect()
+    }
+
+    #[test]
+    fn search_filters_by_directory_and_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("view.sqlite");
+        let cfg = cfg(dir.path());
+        let conn = open_rw(&db).unwrap();
+        add(
+            &conn,
+            "a.jsonl",
+            "/w/app",
+            "2026-11-20T00:00:00Z",
+            &["hi", "fix the flaky migration"],
+        );
+        add(
+            &conn,
+            "b.jsonl",
+            "/w/app/api",
+            "2026-10-01T00:00:00Z",
+            &["migration again"],
+        );
+        add(
+            &conn,
+            "c.jsonl",
+            "/w/apples",
+            "2026-11-25T00:00:00Z",
+            &["migration"],
+        );
+        drop(conn);
+        let q = |cwd: Option<&str>, since: Option<&str>| Query {
+            q: Some("migration".into()),
+            cwd: cwd.map(Into::into),
+            since: since.map(Into::into),
+            ..Query::default()
+        };
+
+        let mut all: Vec<_> = found(&cfg, &db, q(None, None))
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        all.sort();
+        assert_eq!(all, ["a.jsonl", "b.jsonl", "c.jsonl"]);
+        // the hit points at the matching event, not the session's start
+        assert!(found(&cfg, &db, q(None, None)).contains(&("a.jsonl".into(), 1)));
+
+        // a directory and everything under it, by path segment
+        let mut app: Vec<_> = found(&cfg, &db, q(Some("/w/app/"), None))
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        app.sort();
+        assert_eq!(app, ["a.jsonl", "b.jsonl"]);
+
+        assert_eq!(
+            found(&cfg, &db, q(Some("/w/app"), Some("2026-11-01"))),
+            [("a.jsonl".to_string(), 1)]
+        );
+        assert!(found(&cfg, &db, q(None, Some("2026-12-01"))).is_empty());
+    }
 }

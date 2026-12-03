@@ -5,6 +5,7 @@ mod config;
 mod dolt;
 mod hub;
 mod redact;
+mod search;
 mod server;
 mod service;
 mod sources;
@@ -74,6 +75,52 @@ enum Cmd {
         /// First read an extra string to redact from stdin (input hidden)
         #[arg(long)]
         add: bool,
+    },
+    /// Full-text search every archived session, best match first
+    Search {
+        /// words to look for (any of them; files matching more rank higher)
+        #[arg(required = true)]
+        query: Vec<String>,
+        /// claude, codex, pi or memory
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        machine: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// only sessions run in this directory or below it
+        #[arg(long, conflicts_with = "here")]
+        cwd: Option<String>,
+        /// only sessions run in the current directory or below it
+        #[arg(long)]
+        here: bool,
+        /// only sessions active since then: 7d, 12h, or a date like 2026-11-01
+        #[arg(long)]
+        since: Option<String>,
+        /// include subagent transcripts
+        #[arg(long)]
+        subagents: bool,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long, default_value_t = 1)]
+        page: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print an archived session's events (a ref from `agentd search`)
+    Show {
+        /// machine:kind:path, as `agentd search` prints it
+        reference: String,
+        /// first event to show
+        #[arg(long, default_value_t = 0)]
+        from: i64,
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+        /// don't cut long tool output
+        #[arg(long)]
+        full: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Print a redacted secret from this Mac's vault
     Reveal { id: String },
@@ -454,6 +501,59 @@ fn run(cli: Cli) -> Result<bool> {
                 println!(
                     "the next sync force-pushes the rewritten history; other Macs reset to it"
                 );
+            }
+        }
+        Cmd::Search {
+            query,
+            kind,
+            machine,
+            model,
+            cwd,
+            here,
+            since,
+            subagents,
+            limit,
+            page,
+            json,
+        } => {
+            let cwd = if here {
+                Some(std::env::current_dir()?.to_string_lossy().into_owned())
+            } else {
+                cwd
+            };
+            let q = view::Query {
+                q: Some(query.join(" ")),
+                kind,
+                machine,
+                model,
+                cwd,
+                since: since
+                    .map(|s| search::parse_since(&s, dolt::now_ms()))
+                    .transpose()?,
+                subagents,
+                page: page.max(1),
+                limit: limit.clamp(1, 200),
+                ..view::Query::default()
+            };
+            let r = search::search(&cfg, &cfg.view_db(), &q)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                search::print_results(&r);
+            }
+        }
+        Cmd::Show {
+            reference,
+            from,
+            limit,
+            full,
+            json,
+        } => {
+            let s = search::show(&cfg, &cfg.view_db(), &reference, from, limit.clamp(1, 1000))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            } else {
+                search::print_shown(&s, full);
             }
         }
         Cmd::Reveal { id } => match vault(&cfg)?.reveal(&id)? {

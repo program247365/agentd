@@ -46,6 +46,8 @@ Also worth doing for Claude Code, so the transcripts exist to archive: set
 | `agentd ingest` | archive new and changed files only |
 | `agentd serve [--port 3850] [--token-file f]` | the browser, on 127.0.0.1 only; its API needs a token (see below) |
 | `agentd open [--port 3850]` | open the browser, signed in |
+| `agentd search <words…> [--here\|--cwd dir] [--since 7d] [--kind] [--machine] [--model] [--json]` | full-text search from the terminal, best match first; each hit prints the `show` command that opens it |
+| `agentd show <ref> [--from n] [--limit n] [--full] [--json]` | print a session's events from a ref that `search` printed |
 | `agentd verify [--json]` | PASS/FAIL, exit 1 on failure |
 | `agentd secrets [--json]` | count secrets by kind (never values), in the archive and in the agents' own files |
 | `agentd redact [--add]` | re-redact everything and drop the archive's history; `--add` reads an extra string from stdin |
@@ -55,6 +57,26 @@ Also worth doing for Claude Code, so the transcripts exist to archive: set
 | `agentd hub serve` | run the sync hub on a server |
 | `agentd service install` / `uninstall` | LaunchAgents |
 | `agentd paths` | where everything lives |
+
+## Letting your agents search their own history
+
+`agentd search` reads the same index as the browser, from the redacted archive,
+so it never prints a secret, only its marker. It also finds sessions the agent
+has since deleted and sessions from your other Macs. With `--json`, each
+result carries a `ref` and a ready-to-run `show` command, so an agent can go
+from a question to the right part of an old session in two calls:
+
+```sh
+agentd search flaky migration --here --since 30d --json
+agentd show 'my-mac:claude:-Users-me-app/3f1c….jsonl' --from 40 --json
+```
+
+Put a line in your `CLAUDE.md` or `AGENTS.md` so they use it:
+
+> To recall past work on this project, run `agentd search <words> --here --json`,
+> then the `show` command of a result.
+
+The index is as fresh as the last scheduled `agentd run` (`indexed_at` says when).
 
 ## What gets archived
 
